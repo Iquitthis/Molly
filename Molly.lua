@@ -28,7 +28,9 @@ local M1_RESUME = 0.26
 -- only a wasted swing), how often the fighters in the folder are matched against the ones listened to, how far ahead an
 -- enemy is judged, how far past the range enemies are still watched, and how long the click is held.
 local SHOVE_ID = 10471336737
-local SHOVE_AIM = 0
+local SHOVE_AIM = -0.5
+local SHOVE_FACE_HOLD = 0.3
+local SHOVE_REPEAT = 0.14
 local SHOVE_RANGE = 8
 local SHOVE_CLOSE = 4
 local SHOVE_COOLDOWN = 0.5
@@ -38,6 +40,12 @@ local SHOVE_LOOKAHEAD = 0.1
 local SHOVE_SLACK = 10
 local SHOVE_HOLD = 0.04
 local SHOVE_FLAT = Vector3.new(1, 0, 1)
+
+-- Consecutive Block: the string's animation, how far away it is blocked, and how long a string lasts when its track
+-- does not say.
+local CONSEC_ID = 10466974800
+local CONSEC_RANGE = 8.382
+local CONSEC_FALLBACK = 1
 local POPPINS = "rbxasset://fonts/families/Poppins.json"
 local COLORS = {
 	window = Color3.fromRGB(21, 21, 21),
@@ -65,9 +73,12 @@ local settings = {
 	moveTimer = true,
 	animated = false,
 	shoveM1 = false,
-	shoveDelay = 40,
+	shoveDelay = 0,
 	shoveFace = true,
 	keyShove = "None",
+	consecBlock = false,
+	consecLead = 50,
+	keyConsec = "None",
 }
 local localPlayer = playersService.LocalPlayer
 local capture = nil
@@ -91,9 +102,9 @@ for key, value in pairs(settings) do
 	DEFAULTS[key] = value
 end
 
-local RANGES = { shoveDelay = { 0, 150 } }
-local STEPS = { shoveDelay = 5 }
-local KEY_SETTINGS = { "keyOne", "keyTwo", "keyShove" }
+local RANGES = { shoveDelay = { 0, 150 }, consecLead = { 0, 200 } }
+local STEPS = { shoveDelay = 5, consecLead = 5 }
+local KEY_SETTINGS = { "keyOne", "keyTwo", "keyShove", "keyConsec" }
 
 local keyCodes = nil
 
@@ -256,7 +267,7 @@ end
 ---Say what the menu's status card says.
 local function refreshStatus()
 	if Molly.statusSub then
-		Molly.statusSub.Text = settings.shoveM1 and "shove m1 on" or "no features on"
+		Molly.statusSub.Text = (settings.shoveM1 and settings.consecBlock and "shove + consec on") or (settings.shoveM1 and "shove m1 on") or (settings.consecBlock and "consec block on") or "no features on"
 	end
 end
 
@@ -580,6 +591,9 @@ local function canM1(record)
 	return not hasChild(record.model, IGNORE_M1)
 end
 
+-- Block we pressed ourselves, so an M1 knows to let go of it.
+local Block = { held = false }
+
 -- M1.
 local M1 = { nextAt = 0 }
 
@@ -595,7 +609,8 @@ local function sendM1(hold)
 
 	M1.nextAt = now + math.max(M1_GAP, hold + 0.02)
 	local blocking = userInputService:IsKeyDown(BLOCK_KEY)
-	if blocking or userInputService.TouchEnabled then
+	if blocking or userInputService.TouchEnabled or Block.held then
+		Block.held = false
 		send(RELEASE)
 	end
 
@@ -617,7 +632,8 @@ local function sendM1(hold)
 end
 
 -- Shove M1 keeps its state here, so the enemy listeners below can reach it.
-local Shove = { list = {}, count = 0, lag = "none yet" }
+local Shove = { list = {}, again = {}, count = 0, lag = "none yet" }
+local Consec = { list = {}, count = 0 }
 
 -- Enemies: every fighter in the Live folder is listened to. A model that goes away, or whose character is replaced,
 -- has all of its connections let go of, and the folder is matched against the records once a second, so no fighter is
@@ -635,7 +651,7 @@ function Enemies.add(model)
 		return
 	end
 
-	local record = { model = model, alive = true, ready = false, connections = {}, listened = {}, shoveDone = setmetatable({}, { __mode = "k" }) }
+	local record = { model = model, alive = true, ready = false, connections = {}, listened = {}, shoveDone = setmetatable({}, { __mode = "k" }), consecDone = setmetatable({}, { __mode = "k" }) }
 	Enemies.byModel[model] = record
 
 	task.spawn(function()
@@ -663,6 +679,7 @@ function Enemies.add(model)
 			record.listened[source] = true
 			table.insert(record.connections, source.AnimationPlayed:Connect(function(track)
 				Molly.guard("animation", Shove.onTrack, record, track)
+				Molly.guard("consec", Consec.onTrack, record, track)
 			end))
 		end
 
@@ -801,7 +818,35 @@ local function shoveFinished(record, track)
 	end)
 end
 
----Turn to the shover for the swing.
+---Point us at the face lock's enemy. Shift lock (and AutoRotate) turn the character toward the camera every frame, so
+---the turn is written again on every step for a short while, the last one after the camera has had its say.
+local function faceApply()
+	local lock = Shove.face
+	if not lock then
+		return
+	end
+
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if os.clock() > lock.untilAt or not root or not humanoid or not lock.root.Parent then
+		if humanoid then
+			humanoid.AutoRotate = lock.autoRotate
+		end
+
+		Shove.face = nil
+		pcall(runService.UnbindFromRenderStep, runService, "MollyFace")
+		return
+	end
+
+	humanoid.AutoRotate = false
+	local offset = (lock.root.Position - root.Position) * SHOVE_FLAT
+	if offset.Magnitude > 0.1 then
+		root.CFrame = CFrame.new(root.Position, root.Position + offset.Unit)
+	end
+end
+
+---Turn to the shover for the swing and keep facing it for a moment.
 ---@param record table
 local function shoveTurn(record)
 	if not settings.shoveFace then
@@ -809,15 +854,21 @@ local function shoveTurn(record)
 	end
 
 	local character = localPlayer.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	if not root then
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
 		return
 	end
 
-	local offset = (record.root.Position - root.Position) * SHOVE_FLAT
-	if offset.Magnitude > 0.1 then
-		root.CFrame = CFrame.new(root.Position, root.Position + offset.Unit)
+	local now = os.clock()
+	if Shove.face then
+		Shove.face.root = record.root
+		Shove.face.untilAt = now + SHOVE_FACE_HOLD
+	else
+		Shove.face = { root = record.root, untilAt = now + SHOVE_FACE_HOLD, autoRotate = humanoid.AutoRotate }
+		pcall(runService.BindToRenderStep, runService, "MollyFace", Enum.RenderPriority.Last.Value, faceApply)
 	end
+
+	faceApply()
 end
 
 ---Answer the shoves being followed whose delay is up and whose enemy is in reach: the nearest first, one click at a
@@ -872,6 +923,7 @@ function Shove.answer(now, myPos)
 	end
 
 	record.shoveAt = now
+	table.insert(Shove.again, { record = record, track = best.track, marker = best.marker, at = now + SHOVE_REPEAT, until_ = best.seenAt + SHOVE_LIFE + 0.3 })
 	if best.track then
 		shoveFinished(record, best.track)
 	end
@@ -885,6 +937,26 @@ function Shove.answer(now, myPos)
 	Shove.lag = string.format("%d answered, last sent %d ms after seen", Shove.count, math.floor((os.clock() - best.seenAt) * 1000 + 0.5))
 	if Molly.shoveStat then
 		Molly.shoveStat.Text = Shove.lag
+	end
+end
+
+---A shove that is still going a moment after the M1 went out was not stopped (the click was dropped, or the enemy
+---was not yet hittable): swing once more.
+---@param now number
+---@param myPos Vector3
+function Shove.repeatPass(now, myPos)
+	for index = #Shove.again, 1, -1 do
+		local item = Shove.again[index]
+		local record = item.record
+		local active = (item.track and item.track.IsPlaying) or (item.marker and item.marker.Parent)
+		if not active or not record.alive or not record.root.Parent or now > item.until_ then
+			table.remove(Shove.again, index)
+		elseif now >= item.at and now >= M1.nextAt and shoveReady(record, myPos) and canM1(record) then
+			shoveTurn(record)
+			if sendM1(SHOVE_HOLD) then
+				table.remove(Shove.again, index)
+			end
+		end
 	end
 end
 
@@ -954,6 +1026,7 @@ end
 ---@param now number
 ---@param myPos Vector3?
 function Shove.step(now, myPos)
+	faceApply()
 	if not settings.shoveM1 then
 		if #Shove.list > 0 then
 			table.clear(Shove.list)
@@ -984,11 +1057,156 @@ function Shove.step(now, myPos)
 	end
 
 	Shove.answer(now, myPos)
+	Shove.repeatPass(now, myPos)
 end
 
 ---Forget everything a shove was about to do.
 function Shove.reset()
 	table.clear(Shove.list)
+	table.clear(Shove.again)
+	if Shove.face then
+		Shove.face.untilAt = 0
+		faceApply()
+	end
+end
+
+-- Consecutive Block. A string of punches is blocked from the first frame it is aimed at us in reach, and the block is
+-- let go of a moment before the string ends, so the player can M1 back in its endlag. Detection reads the enemy's playing
+-- animations every frame, as the shove does, and answers on the frame the animation event fires.
+
+---Let go of block if we are the ones holding it.
+local function consecRelease()
+	if Block.held then
+		Block.held = false
+		if not userInputService:IsKeyDown(BLOCK_KEY) then
+			send(RELEASE)
+		end
+	end
+end
+
+---Forget a finished string's track a moment after it stops, since the game plays the same track object again.
+---@param record table
+---@param track AnimationTrack
+local function consecFinished(record, track)
+	record.consecDone[track] = true
+	pcall(function()
+		local connection
+		connection = track.Stopped:Connect(function()
+			connection:Disconnect()
+			task.delay(0.3, function()
+				record.consecDone[track] = nil
+			end)
+		end)
+	end)
+end
+
+---The string has ended (or is about to): let go of block so the player can M1 back.
+---@param item table
+local function consecFinish(item)
+	if item.holding then
+		consecRelease()
+	end
+end
+
+---Follow a string from the moment it starts.
+---@param record table
+---@param track AnimationTrack
+function Consec.onTrack(record, track)
+	if not settings.consecBlock or not record.ready or not record.alive or record.consecDone[track] or not track.IsPlaying then
+		return
+	end
+
+	local id = tonumber(string.match(track.Animation and track.Animation.AnimationId or "", "%d+"))
+	if id ~= CONSEC_ID then
+		return
+	end
+
+	for _, item in ipairs(Consec.list) do
+		if item.track == track then
+			return
+		end
+	end
+
+	consecFinished(record, track)
+	local now = os.clock()
+	local speed = track.Speed > 0 and track.Speed or 1
+	local length = track.Length > 0 and track.Length or CONSEC_FALLBACK
+	local began = now - track.TimePosition / speed
+	table.insert(Consec.list, { record = record, track = track, holding = false, endsAt = began + length / speed })
+	local myPos = getSelf()
+	if myPos then
+		Consec.step(now, myPos)
+	end
+end
+
+---Block the strings that are aimed at us in reach, and finish the ones that are over.
+---@param now number
+---@param myPos Vector3?
+function Consec.step(now, myPos)
+	if not settings.consecBlock then
+		if #Consec.list > 0 then
+			Consec.reset()
+		end
+
+		return
+	end
+
+	if not myPos then
+		return
+	end
+
+	Enemies.sync(now)
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent and ((record.root.Position - myPos) * SHOVE_FLAT).Magnitude <= CONSEC_RANGE + SHOVE_SLACK then
+			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
+				Consec.onTrack(record, track)
+			end
+		end
+	end
+
+	for index = #Consec.list, 1, -1 do
+		local item = Consec.list[index]
+		local record, track = item.record, item.track
+		local over = not track.IsPlaying or now >= item.endsAt - settings.consecLead / 1000
+		local dead = not record.alive or not record.root.Parent or selfDown()
+		if dead then
+			if item.holding then
+				consecRelease()
+			end
+
+			table.remove(Consec.list, index)
+		elseif over then
+			consecFinish(item)
+			table.remove(Consec.list, index)
+		elseif not item.holding then
+			-- Blocks once the string is aimed at us in reach, and keeps it up until it ends.
+			local distance, toMe = shoveDistance(record, myPos)
+			local aimed = distance <= SHOVE_CLOSE or toMe.Magnitude < 0.01 or (record.root.CFrame.LookVector * SHOVE_FLAT).Unit:Dot(toMe.Unit) >= SHOVE_AIM
+			if distance <= CONSEC_RANGE and aimed and answerable(record) and not (isrbxactive and not isrbxactive()) then
+				item.holding = true
+				Consec.count += 1
+				if not userInputService:IsKeyDown(BLOCK_KEY) then
+					Block.held = true
+					send(PRESS)
+				end
+
+				if Molly.consecStat then
+					Molly.consecStat.Text = string.format("%d blocked", Consec.count)
+				end
+			end
+		end
+	end
+end
+
+---Let go of everything.
+function Consec.reset()
+	for _, item in ipairs(Consec.list) do
+		if item.holding then
+			consecRelease()
+		end
+	end
+
+	table.clear(Consec.list)
 end
 
 function Molly.select(name)
@@ -1028,6 +1246,7 @@ function Molly.detach()
 	end
 
 	Shove.reset()
+	Consec.reset()
 	for _, connection in ipairs(Molly.connections) do
 		connection:Disconnect()
 	end
@@ -1092,6 +1311,13 @@ local function build()
 	checkbox(shove, 88, "Face enemy", "shoveFace")
 	slider(shove, 114, "M1 Delay", "shoveDelay", 0, 150, 5, " ms")
 	Molly.shoveStat = label(shove, Shove.lag, 13, 152, 242, 17, 10, COLORS.dim)
+
+	-- Combat: Consecutive Block.
+	local consec = card(pages.Combat, "Consecutive Block", 10, 206, 268, 152)
+	checkbox(consec, 37, "Consecutive Block", "consecBlock")
+	keybind(consec, 62, "Toggle Key", "keyConsec", "keyOne")
+	slider(consec, 88, "Unblock Lead", "consecLead", 0, 200, 5, " ms")
+	Molly.consecStat = label(consec, "0 blocked", 13, 126, 242, 17, 10, COLORS.dim)
 	refreshStatus()
 
 	-- Indicator: the move timer readout.
@@ -1176,6 +1402,11 @@ local function build()
 		local name = input.KeyCode.Name
 		if name == settings.keyOne or name == settings.keyTwo then
 			setOpen(not window.Visible)
+		elseif name == settings.keyConsec then
+			settings.consecBlock = not settings.consecBlock
+			Molly.painters.consecBlock()
+			refreshStatus()
+			Config.queueSave()
 		elseif name == settings.keyShove then
 			settings.shoveM1 = not settings.shoveM1
 			Molly.painters.shoveM1()
@@ -1187,7 +1418,9 @@ local function build()
 	-- Every feature runs from here, each in its own guard so one failing does not stop the others.
 	local function frameStep()
 		local now = os.clock()
-		Molly.guard("shove", Shove.step, now, getSelf())
+		local myPos = getSelf()
+		Molly.guard("consec", Consec.step, now, myPos)
+		Molly.guard("shove", Shove.step, now, myPos)
 	end
 
 	-- Before the physics step as well as after it, so a shove is seen a frame sooner.
