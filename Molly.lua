@@ -8,7 +8,7 @@ if shared.Molly then
 	pcall(shared.Molly.detach)
 end
 
-local Molly = { connections = {}, pages = {}, tabs = {}, painters = {}, dead = false }
+local Molly = { connections = {}, pages = {}, tabs = {}, painters = {}, held = {}, dead = false }
 
 -- Constants.
 local WINDOW = Vector2.new(700, 446)
@@ -46,6 +46,68 @@ local SHOVE_FLAT = Vector3.new(1, 0, 1)
 local CONSEC_ID = 10466974800
 local CONSEC_RANGE = 8.382
 local CONSEC_FALLBACK = 1
+
+-- Auto Block: the animations of plain M1 swings and of the M1 uppercut (the uppercut move is not in it); how wide the
+-- aim cone is (widened by how much of the view our body fills, never past the maximum) and how wide it is up close;
+-- how far in front of us an enemy must be (the cosine of the angle, since block only stops blows from the front) and
+-- how near counts as overlapping; how far past the range a held block lasts; how long a swing's track may stop before
+-- its end and still count as cut short; how long a marker's hold is renewed for, and the longest a marker swing is
+-- followed; how long a swing lasts when its track does not say; the most the ping adds to a hold; how far ahead an
+-- enemy's position is read; and the shortest hold the marker may end.
+local UPPERCUT_IDS = { [10503381238] = true, [13379003796] = true }
+local M1_IDS = {
+	[10469493270] = true,
+	[10469630950] = true,
+	[10469639222] = true,
+	[10469643643] = true,
+	[13532562418] = true,
+	[13532600125] = true,
+	[13532604085] = true,
+	[13294471966] = true,
+	[13491635433] = true,
+	[13296577783] = true,
+	[13295919399] = true,
+	[13295936866] = true,
+	[13370310513] = true,
+	[13390230973] = true,
+	[13378751717] = true,
+	[13378708199] = true,
+	[14004222985] = true,
+	[13997092940] = true,
+	[14001963401] = true,
+	[14136436157] = true,
+	[15259161390] = true,
+	[15240216931] = true,
+	[15240176873] = true,
+	[15162694192] = true,
+	[16515503507] = true,
+	[16515520431] = true,
+	[16515448089] = true,
+	[16552234590] = true,
+	[17889458563] = true,
+	[17889461810] = true,
+	[17889471098] = true,
+	[17889290569] = true,
+	[123005629431309] = true,
+	[100059874351664] = true,
+	[104895379416342] = true,
+}
+local BLOCK_AIM = math.rad(70)
+local BLOCK_AIM_MAX = math.rad(115)
+local BLOCK_HITBOX = 2.5
+local BLOCK_CLOSE = 5
+local BLOCK_CLOSE_AIM = math.rad(110)
+local BLOCK_RELEASE_PAST = 8
+local BLOCK_CUT_SLACK = 0.04
+local BLOCK_MARKER_RENEW = 0.12
+local BLOCK_MARKER_MAX = 1
+local BLOCK_FALLBACK = 0.5
+local BLOCK_PING_MAX = 0.1
+local BLOCK_FRONT = -0.2
+local SIDE_IDS = { [10480793962] = true, [10480796021] = true }
+local BLOCK_OVERLAP = 2
+local BLOCK_LOOKAHEAD = 0.2
+local BLOCK_MIN_HOLD = 0.1
 local POPPINS = "rbxasset://fonts/families/Poppins.json"
 local COLORS = {
 	window = Color3.fromRGB(21, 21, 21),
@@ -56,6 +118,7 @@ local COLORS = {
 	accent = Color3.fromRGB(151, 117, 127),
 	text = Color3.fromRGB(226, 226, 226),
 	dim = Color3.fromRGB(128, 128, 128),
+	on = Color3.fromRGB(94, 203, 119),
 }
 
 -- Services.
@@ -64,6 +127,7 @@ local runService = game:GetService("RunService")
 local coreGui = game:GetService("CoreGui")
 local playersService = game:GetService("Players")
 local httpService = game:GetService("HttpService")
+local statsService = game:GetService("Stats")
 
 -- State.
 local settings = {
@@ -79,8 +143,59 @@ local settings = {
 	consecBlock = false,
 	consecLead = 50,
 	keyConsec = "None",
+	autoBlock = false,
+	blockUppercut = true,
+	blockRange = 12,
+	blockTail = 40,
+	keyBlock = "None",
+	deviceSpoof = false,
+	keySpoof = "None",
+	mouseTap = false,
+	keyTap = "None",
+	holdShove = false,
+	holdConsec = false,
+	holdBlock = false,
+	holdSide = false,
+	holdPredict = false,
+	sideM1 = false,
+	keySide = "None",
+	sideRange = 10,
+	sideDelay = 0,
+	sidePredict = false,
+	keyPredict = "None",
+	predictRange = 12,
+	predictTail = 200,
+	featIndicator = true,
+	featX = 0.012,
+	featY = 0.35,
 }
 local localPlayer = playersService.LocalPlayer
+
+-- The features of the Combat tab: the setting that switches each on, its key, and the setting that makes the key a hold.
+-- In Hold mode the checkbox is the master switch and the feature runs only while its key is down; the key never touches
+-- the checkbox.
+local FEATURES = {
+	{ flag = "shoveM1", name = "Shove M1", key = "keyShove", hold = "holdShove" },
+	{ flag = "consecBlock", name = "Consecutive Block", key = "keyConsec", hold = "holdConsec" },
+	{ flag = "autoBlock", name = "Auto Block", key = "keyBlock", hold = "holdBlock" },
+	{ flag = "sideM1", name = "Side Dash M1", key = "keySide", hold = "holdSide" },
+	{ flag = "sidePredict", name = "Predict Block", key = "keyPredict", hold = "holdPredict" },
+}
+local HOLD_OF = {}
+for _, feature in ipairs(FEATURES) do
+	HOLD_OF[feature.flag] = feature.hold
+end
+
+---Whether a feature is running right now.
+---@param flag string
+---@return boolean
+local function active(flag)
+	if not settings[flag] then
+		return false
+	end
+
+	return not settings[HOLD_OF[flag]] or Molly.held[flag] == true
+end
 local capture = nil
 local dragMode = false
 local timerEnd = 0
@@ -102,9 +217,9 @@ for key, value in pairs(settings) do
 	DEFAULTS[key] = value
 end
 
-local RANGES = { shoveDelay = { 0, 150 }, consecLead = { 0, 200 } }
-local STEPS = { shoveDelay = 5, consecLead = 5 }
-local KEY_SETTINGS = { "keyOne", "keyTwo", "keyShove", "keyConsec" }
+local RANGES = { shoveDelay = { 0, 150 }, consecLead = { 0, 200 }, blockRange = { 5, 30 }, blockTail = { 0, 150 }, sideRange = { 4, 20 }, sideDelay = { 0, 150 }, predictRange = { 5, 30 }, predictTail = { 0, 400 }, featX = { 0, 1 }, featY = { 0, 1 } }
+local STEPS = { shoveDelay = 5, consecLead = 5, blockRange = 1, blockTail = 5, sideRange = 1, sideDelay = 5, predictRange = 1, predictTail = 5, featX = 0.001, featY = 0.001 }
+local KEY_SETTINGS = { "keyOne", "keyTwo", "keyShove", "keyConsec", "keyBlock", "keySpoof", "keyTap", "keySide", "keyPredict" }
 
 local keyCodes = nil
 
@@ -266,9 +381,18 @@ end
 
 ---Say what the menu's status card says.
 local function refreshStatus()
-	if Molly.statusSub then
-		Molly.statusSub.Text = (settings.shoveM1 and settings.consecBlock and "shove + consec on") or (settings.shoveM1 and "shove m1 on") or (settings.consecBlock and "consec block on") or "no features on"
+	if not Molly.statusSub then
+		return
 	end
+
+	local on = {}
+	for _, feature in ipairs(FEATURES) do
+		if active(feature.flag) then
+			table.insert(on, feature.name)
+		end
+	end
+
+	Molly.statusSub.Text = #on > 0 and #on .. " feature" .. (#on > 1 and "s" or "") .. " on" or "no features on"
 end
 
 local function create(class, props, parent)
@@ -326,7 +450,7 @@ local function button(parent, text, x, y, width, height, color, callback)
 end
 
 ---Drag target by handle. A press that barely moves still counts as a click.
-local function draggable(handle, target, allowed)
+local function draggable(handle, target, allowed, finished)
 	local start, origin
 	connect(handle.InputBegan, function(input)
 		local kind = input.UserInputType
@@ -342,7 +466,11 @@ local function draggable(handle, target, allowed)
 	end)
 	connect(userInputService.InputEnded, function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			local moved = start ~= nil
 			start = nil
+			if moved and finished then
+				finished()
+			end
 		end
 	end)
 end
@@ -591,8 +719,70 @@ local function canM1(record)
 	return not hasChild(record.model, IGNORE_M1)
 end
 
--- Block we pressed ourselves, so an M1 knows to let go of it.
-local Block = { held = false }
+-- Block: every swing or string owns its own hold, and block is down while any hold is. Block that the player holds
+-- with the key is never pressed again or let go of from here.
+local Block = { holding = false, holds = {}, pausedUntil = 0 }
+
+-- A click of the mouse held down by Mouse Tap: no automatic M1 goes out while it is.
+local Tap = { down = false }
+
+---Press or let go of block to match the holds.
+---@param now number
+function Block.update(now)
+	local wanted = false
+	for owner, deadline in pairs(Block.holds) do
+		if deadline <= now then
+			Block.holds[owner] = nil
+		else
+			wanted = true
+		end
+	end
+
+	if wanted then
+		if not Block.holding and now >= Block.pausedUntil and not userInputService:IsKeyDown(BLOCK_KEY) and not selfDown() then
+			Block.holding = send(PRESS)
+		end
+
+		return
+	end
+
+	if Block.holding then
+		Block.holding = false
+		if not userInputService:IsKeyDown(BLOCK_KEY) then
+			send(RELEASE)
+		end
+	end
+end
+
+---Hold block for this owner from now.
+---@param owner table
+---@param seconds number
+---@param now number
+function Block.hold(owner, seconds, now)
+	Block.holds[owner] = now + seconds
+	Block.update(now)
+end
+
+---Drop one owner's hold.
+---@param owner table
+---@param now number
+function Block.cut(owner, now)
+	if Block.holds[owner] ~= nil then
+		Block.holds[owner] = nil
+		Block.update(now)
+	end
+end
+
+---Forget every hold, and let go of block when asked to.
+---@param release boolean?
+function Block.reset(release)
+	table.clear(Block.holds)
+	local was = Block.holding
+	Block.holding = false
+	if was and release and not userInputService:IsKeyDown(BLOCK_KEY) then
+		send(RELEASE)
+	end
+end
 
 -- M1.
 local M1 = { nextAt = 0 }
@@ -603,14 +793,16 @@ local M1 = { nextAt = 0 }
 ---@return boolean sent False when the gap after the last M1 has not passed, or we cannot act.
 local function sendM1(hold)
 	local now = os.clock()
-	if Molly.dead or now < M1.nextAt or not getCommunicate() or selfDown() then
+	if Molly.dead or Tap.down or now < M1.nextAt or not getCommunicate() or selfDown() then
 		return false
 	end
 
 	M1.nextAt = now + math.max(M1_GAP, hold + 0.02)
 	local blocking = userInputService:IsKeyDown(BLOCK_KEY)
-	if blocking or userInputService.TouchEnabled or Block.held then
-		Block.held = false
+	if blocking or userInputService.TouchEnabled or Block.holding then
+		-- Our own block is dropped for the swing and comes back on its own while a hold is still on.
+		Block.holding = false
+		Block.pausedUntil = now + hold + 0.06
 		send(RELEASE)
 	end
 
@@ -634,6 +826,9 @@ end
 -- Shove M1 keeps its state here, so the enemy listeners below can reach it.
 local Shove = { list = {}, again = {}, count = 0, lag = "none yet" }
 local Consec = { list = {}, count = 0 }
+local AutoBlock = { list = {}, count = 0 }
+local SideDash = { pending = {}, count = 0 }
+local Predict = { list = {}, count = 0 }
 
 -- Enemies: every fighter in the Live folder is listened to. A model that goes away, or whose character is replaced,
 -- has all of its connections let go of, and the folder is matched against the records once a second, so no fighter is
@@ -651,7 +846,7 @@ function Enemies.add(model)
 		return
 	end
 
-	local record = { model = model, alive = true, ready = false, connections = {}, listened = {}, shoveDone = setmetatable({}, { __mode = "k" }), consecDone = setmetatable({}, { __mode = "k" }) }
+	local record = { model = model, alive = true, ready = false, connections = {}, listened = {}, shoveDone = setmetatable({}, { __mode = "k" }), consecDone = setmetatable({}, { __mode = "k" }), blockDone = setmetatable({}, { __mode = "k" }), predictDone = setmetatable({}, { __mode = "k" }), sideDone = setmetatable({}, { __mode = "k" }), sideTracks = setmetatable({}, { __mode = "k" }) }
 	Enemies.byModel[model] = record
 
 	task.spawn(function()
@@ -680,6 +875,9 @@ function Enemies.add(model)
 			table.insert(record.connections, source.AnimationPlayed:Connect(function(track)
 				Molly.guard("animation", Shove.onTrack, record, track)
 				Molly.guard("consec", Consec.onTrack, record, track)
+				Molly.guard("autoblock", AutoBlock.onTrack, record, track)
+				Molly.guard("predict", Predict.onTrack, record, track)
+				Molly.guard("side", SideDash.onTrack, record, track)
 			end))
 		end
 
@@ -693,6 +891,15 @@ function Enemies.add(model)
 		table.insert(record.connections, model.DescendantAdded:Connect(function(instance)
 			if instance.Name == "Shove" then
 				Molly.guard("marker", Shove.onMarker, record, instance)
+			elseif instance.Name == "M1ing" and instance.Parent == model then
+				Molly.guard("blockmarker", AutoBlock.onMarker, record, instance)
+			end
+
+			if instance.Name == "SideDash" or instance.Name == "dodgevelocity" or instance.Name == "InDash" then
+				Molly.guard("sidemarker", SideDash.onMarker, record, instance)
+				if instance.Name == "SideDash" then
+					Molly.guard("predictmarker", Predict.onMarker, record, instance)
+				end
 			end
 		end))
 		table.insert(record.connections, humanoid.Died:Connect(function()
@@ -761,6 +968,30 @@ function Enemies.start()
 		connect(live.ChildAdded, Enemies.add)
 		connect(live.ChildRemoved, Enemies.remove)
 	end)
+end
+
+---The tracks an enemy is playing. They are read once per frame (in the pass before physics) and the pass after it
+---reuses them: events cover anything that starts in between.
+---@param record table
+---@return table
+local function playingTracks(record)
+	if not record.tracks or (Molly.fresh and record.tracksPass ~= Molly.pass) then
+		record.tracks = record.source:GetPlayingAnimationTracks()
+		record.tracksPass = Molly.pass
+	end
+
+	return record.tracks
+end
+
+---Whether an enemy is within this many studs across the ground, without making any vectors.
+---@param record table
+---@param myPos Vector3
+---@param reach number
+---@return boolean
+local function isNear(record, myPos, reach)
+	local position = record.root.Position
+	local dx, dz = position.X - myPos.X, position.Z - myPos.Z
+	return dx * dx + dz * dz <= reach * reach
 end
 
 -- Shove M1. An enemy's shove is answered with an M1 that cuts it off. Detection does not rest on an event: each frame
@@ -840,7 +1071,18 @@ local function faceApply()
 	end
 
 	humanoid.AutoRotate = false
-	local offset = (lock.root.Position - root.Position) * SHOVE_FLAT
+	local target = lock.root.Position
+	if lock.lead and lock.lead > 0 then
+		-- Aim a little ahead of a dasher, never more than a few studs.
+		local ahead = lock.root.AssemblyLinearVelocity * SHOVE_FLAT * lock.lead
+		if ahead.Magnitude > 3 then
+			ahead = ahead.Unit * 3
+		end
+
+		target = target + ahead
+	end
+
+	local offset = (target - root.Position) * SHOVE_FLAT
 	if offset.Magnitude > 0.1 then
 		root.CFrame = CFrame.new(root.Position, root.Position + offset.Unit)
 	end
@@ -848,7 +1090,7 @@ end
 
 ---Turn to the shover for the swing and keep facing it for a moment.
 ---@param record table
-local function shoveTurn(record)
+local function shoveTurn(record, lead)
 	if not settings.shoveFace then
 		return
 	end
@@ -862,9 +1104,10 @@ local function shoveTurn(record)
 	local now = os.clock()
 	if Shove.face then
 		Shove.face.root = record.root
+		Shove.face.lead = lead
 		Shove.face.untilAt = now + SHOVE_FACE_HOLD
 	else
-		Shove.face = { root = record.root, untilAt = now + SHOVE_FACE_HOLD, autoRotate = humanoid.AutoRotate }
+		Shove.face = { root = record.root, lead = lead, untilAt = now + SHOVE_FACE_HOLD, autoRotate = humanoid.AutoRotate }
 		pcall(runService.BindToRenderStep, runService, "MollyFace", Enum.RenderPriority.Last.Value, faceApply)
 	end
 
@@ -972,7 +1215,7 @@ end
 ---@param record table
 ---@param track AnimationTrack
 function Shove.onTrack(record, track)
-	if not settings.shoveM1 or not record.ready or not record.alive then
+	if not active("shoveM1") or not record.ready or not record.alive then
 		return
 	end
 
@@ -1002,7 +1245,7 @@ end
 ---@param record table
 ---@param marker Instance
 function Shove.onMarker(record, marker)
-	if not settings.shoveM1 or not record.ready or not record.alive or record.shoveDone[marker] then
+	if not active("shoveM1") or not record.ready or not record.alive or record.shoveDone[marker] then
 		return
 	end
 
@@ -1027,7 +1270,7 @@ end
 ---@param myPos Vector3?
 function Shove.step(now, myPos)
 	faceApply()
-	if not settings.shoveM1 then
+	if not active("shoveM1") then
 		if #Shove.list > 0 then
 			table.clear(Shove.list)
 		end
@@ -1042,16 +1285,18 @@ function Shove.step(now, myPos)
 	-- Persistent detection: nothing depends on an event arriving. Every frame, each enemy near enough has its playing
 	-- animations listed and its character searched for the shove marker, so a shove is found whether its event fired
 	-- or not, and whichever of the two shows first.
-	Enemies.sync(now)
-	for _, record in pairs(Enemies.byModel) do
-		if record.ready and record.alive and record.root.Parent and ((record.root.Position - myPos) * SHOVE_FLAT).Magnitude <= SHOVE_RANGE + SHOVE_SLACK then
-			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
-				Shove.onTrack(record, track)
-			end
+	if Molly.fresh then
+		Enemies.sync(now)
+		for _, record in pairs(Enemies.byModel) do
+			if record.ready and record.alive and record.root.Parent and isNear(record, myPos, SHOVE_RANGE + SHOVE_SLACK) then
+				for _, track in ipairs(playingTracks(record)) do
+					Shove.onTrack(record, track)
+				end
 
-			local marker = record.model:FindFirstChild("Shove", true)
-			if marker then
-				Shove.onMarker(record, marker)
+				local marker = record.model:FindFirstChild("Shove", true)
+				if marker then
+					Shove.onMarker(record, marker)
+				end
 			end
 		end
 	end
@@ -1075,13 +1320,8 @@ end
 -- animations every frame, as the shove does, and answers on the frame the animation event fires.
 
 ---Let go of block if we are the ones holding it.
-local function consecRelease()
-	if Block.held then
-		Block.held = false
-		if not userInputService:IsKeyDown(BLOCK_KEY) then
-			send(RELEASE)
-		end
-	end
+local function consecRelease(item)
+	Block.cut(item, os.clock())
 end
 
 ---Forget a finished string's track a moment after it stops, since the game plays the same track object again.
@@ -1104,7 +1344,7 @@ end
 ---@param item table
 local function consecFinish(item)
 	if item.holding then
-		consecRelease()
+		consecRelease(item)
 	end
 end
 
@@ -1112,7 +1352,7 @@ end
 ---@param record table
 ---@param track AnimationTrack
 function Consec.onTrack(record, track)
-	if not settings.consecBlock or not record.ready or not record.alive or record.consecDone[track] or not track.IsPlaying then
+	if not active("consecBlock") or not record.ready or not record.alive or record.consecDone[track] or not track.IsPlaying then
 		return
 	end
 
@@ -1143,7 +1383,7 @@ end
 ---@param now number
 ---@param myPos Vector3?
 function Consec.step(now, myPos)
-	if not settings.consecBlock then
+	if not active("consecBlock") then
 		if #Consec.list > 0 then
 			Consec.reset()
 		end
@@ -1155,11 +1395,13 @@ function Consec.step(now, myPos)
 		return
 	end
 
-	Enemies.sync(now)
-	for _, record in pairs(Enemies.byModel) do
-		if record.ready and record.alive and record.root.Parent and ((record.root.Position - myPos) * SHOVE_FLAT).Magnitude <= CONSEC_RANGE + SHOVE_SLACK then
-			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
-				Consec.onTrack(record, track)
+	if Molly.fresh then
+		Enemies.sync(now)
+		for _, record in pairs(Enemies.byModel) do
+			if record.ready and record.alive and record.root.Parent and isNear(record, myPos, CONSEC_RANGE + SHOVE_SLACK) then
+				for _, track in ipairs(playingTracks(record)) do
+					Consec.onTrack(record, track)
+				end
 			end
 		end
 	end
@@ -1171,7 +1413,7 @@ function Consec.step(now, myPos)
 		local dead = not record.alive or not record.root.Parent or selfDown()
 		if dead then
 			if item.holding then
-				consecRelease()
+				consecRelease(item)
 			end
 
 			table.remove(Consec.list, index)
@@ -1185,10 +1427,7 @@ function Consec.step(now, myPos)
 			if distance <= CONSEC_RANGE and aimed and answerable(record) and not (isrbxactive and not isrbxactive()) then
 				item.holding = true
 				Consec.count += 1
-				if not userInputService:IsKeyDown(BLOCK_KEY) then
-					Block.held = true
-					send(PRESS)
-				end
+				Block.hold(item, math.huge, now)
 
 				if Molly.consecStat then
 					Molly.consecStat.Text = string.format("%d blocked", Consec.count)
@@ -1202,11 +1441,1027 @@ end
 function Consec.reset()
 	for _, item in ipairs(Consec.list) do
 		if item.holding then
-			consecRelease()
+			consecRelease(item)
 		end
 	end
 
 	table.clear(Consec.list)
+end
+
+-- Auto Block. Only M1 swings and M1 uppercuts are answered (the uppercut move, shoves, strings and everything else
+-- are left alone). A swing is blocked on the frame its animation starts, or the frame the enemy's M1 marker appears,
+-- whichever the game shows first. Block only stops blows from the front, so an enemy is a threat only while it is in
+-- front of us, aimed at us, and (where it will be when the blow lands) in reach. Every swing owns its own hold, so a
+-- chain of M1s is one unbroken block. A hold ends when the swing does: when the game takes the enemy's M1 marker away,
+-- when its track ends (plus the tail and half the ping), or at once when the swing is cut short (the track stops early,
+-- or the enemy is ragdolled, frozen or launched).
+
+local pingAt, pingValue = -1, 0
+
+---Half the round trip, so a hold lasts until the server has seen the swing end.
+---@param now number
+---@return number
+local function pingLead(now)
+	if now - pingAt >= 0.5 then
+		pingAt = now
+		local ok, value = pcall(function()
+			return statsService.Network.ServerStatsItem["Data Ping"]:GetValue()
+		end)
+		pingValue = ok and type(value) == "number" and math.clamp(value / 2000, 0, BLOCK_PING_MAX) or 0
+	end
+
+	return pingValue
+end
+
+---The way we face, flat on the ground.
+---@return Vector3?
+local function getSelfLook()
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	return root and root.CFrame.LookVector * SHOVE_FLAT
+end
+
+---Whether a blow from this enemy can be stopped by blocking and is meant for us: in front of us, aimed at us (the cone
+---widens with how much of the view our body fills), and at this distance.
+---@param record table
+---@param myPos Vector3
+---@param myLook Vector3?
+---@param distance number
+---@return boolean
+local function blockAimed(record, myPos, myLook, distance)
+	local toMe = (myPos - record.root.Position) * SHOVE_FLAT
+	if toMe.Magnitude < 0.01 then
+		return true
+	end
+
+	if distance > BLOCK_OVERLAP and myLook and myLook.Magnitude > 0.01 and myLook.Unit:Dot(-toMe.Unit) < BLOCK_FRONT then
+		return false
+	end
+
+	local look = record.root.CFrame.LookVector * SHOVE_FLAT
+	if look.Magnitude < 0.01 then
+		return true
+	end
+
+	local limit = distance <= BLOCK_CLOSE and BLOCK_CLOSE_AIM or math.min(BLOCK_AIM + math.atan(BLOCK_HITBOX / distance), BLOCK_AIM_MAX)
+	return math.acos(math.clamp(look.Unit:Dot(toMe.Unit), -1, 1)) <= limit
+end
+
+---Where the enemy is in relation to us when the blow lands: across the ground, now or a little ahead (never past the
+---end of the swing), whichever is nearer.
+---@param record table
+---@param myPos Vector3
+---@param seconds number
+---@return number
+local function threatDistance(record, myPos, seconds)
+	local position = record.root.Position
+	local velocity = record.root.AssemblyLinearVelocity
+	local ahead = math.clamp(seconds, 0, BLOCK_LOOKAHEAD)
+	local nowX, nowZ = position.X - myPos.X, position.Z - myPos.Z
+	local laterX, laterZ = nowX + velocity.X * ahead, nowZ + velocity.Z * ahead
+	return math.min(math.sqrt(nowX * nowX + nowZ * nowZ), math.sqrt(laterX * laterX + laterZ * laterZ))
+end
+
+---Drop one swing's hold.
+---@param item table
+local function blockCut(item)
+	Block.cut(item, os.clock())
+end
+
+---Whether a swing was cut short: the enemy was ragdolled, frozen or launched.
+---@param record table
+---@return boolean
+local function swingCancelled(record)
+	local model = record.model
+	return model:FindFirstChild("Ragdoll") ~= nil or model:FindFirstChild("Freeze") ~= nil or model:FindFirstChild("BeingLaunched") ~= nil
+end
+
+---Judge one swing: block it if it is a threat, and say whether it is over.
+---@param item table
+---@param now number
+---@param myPos Vector3
+---@param myLook Vector3?
+---@return boolean done
+local function blockJudge(item, now, myPos, myLook)
+	local record, track = item.record, item.track
+	if not record.alive or not record.root.Parent or selfDown() then
+		blockCut(item)
+		return true
+	end
+
+	-- A swing that was cut short stops blocking at once, however much of its track was left.
+	if swingCancelled(record) or (track and not track.IsPlaying and now < item.endsAt - BLOCK_CUT_SLACK) then
+		blockCut(item)
+		return true
+	end
+
+	local tail = settings.blockTail / 1000
+	local settle = tail + item.ping
+
+	-- The game's own marker ends the swing when it goes, once it has been seen, and never sooner than a minimum hold.
+	local marker = item.marker or record.m1ing
+	if marker and marker.Parent then
+		item.sawMarker = true
+	elseif item.sawMarker and not item.gone and (not item.holdAt or now - item.holdAt >= BLOCK_MIN_HOLD) then
+		item.gone = now
+		item.endsAt = math.min(item.endsAt, now)
+		if item.holding then
+			Block.hold(item, settle, now)
+		end
+	end
+
+	if now >= item.endsAt + settle then
+		blockCut(item)
+		return true
+	end
+
+	local distance = threatDistance(record, myPos, item.endsAt - now)
+	if item.holding then
+		if distance > settings.blockRange + BLOCK_RELEASE_PAST then
+			blockCut(item)
+			return true
+		end
+
+		-- A marker lasts as long as the swing does, so its hold is renewed for as long as it is there.
+		if item.marker and not item.gone then
+			Block.hold(item, BLOCK_MARKER_RENEW + item.ping, now)
+		end
+
+		return false
+	end
+
+	if distance <= settings.blockRange and blockAimed(record, myPos, myLook, distance) and answerable(record) and not (isrbxactive and not isrbxactive()) then
+		item.holding = true
+		item.holdAt = now
+		AutoBlock.count += 1
+		if Molly.blockStat then
+			Molly.blockStat.Text = string.format("%d blocked", AutoBlock.count)
+		end
+
+		if item.marker and not item.gone then
+			Block.hold(item, BLOCK_MARKER_RENEW + item.ping, now)
+		else
+			Block.hold(item, math.max(item.endsAt + settle - now, settle), now)
+		end
+	end
+
+	return false
+end
+
+---Start following a swing.
+---@param record table
+---@param track AnimationTrack?
+---@param marker Instance?
+local function blockAdd(record, track, marker)
+	local now = os.clock()
+	local item = { record = record, track = track, marker = marker, holding = false, ping = pingLead(now) }
+	if track then
+		local speed = track.Speed > 0 and track.Speed or 1
+		local length = track.Length > 0 and track.Length or BLOCK_FALLBACK
+		item.endsAt = now - track.TimePosition / speed + length / speed
+	else
+		item.endsAt = now + BLOCK_MARKER_MAX
+	end
+
+	table.insert(AutoBlock.list, item)
+	local myPos = getSelf()
+	if myPos and blockJudge(item, now, myPos, getSelfLook()) then
+		table.remove(AutoBlock.list, table.find(AutoBlock.list, item))
+	end
+end
+
+---An enemy played an animation: an M1 swing or an M1 uppercut is followed.
+---@param record table
+---@param track AnimationTrack
+function AutoBlock.onTrack(record, track)
+	if not active("autoBlock") or not record.ready or not record.alive or record.blockDone[track] or not track.IsPlaying then
+		return
+	end
+
+	local id = tonumber(string.match(track.Animation and track.Animation.AnimationId or "", "%d+"))
+	if not id or not (M1_IDS[id] or (settings.blockUppercut and UPPERCUT_IDS[id])) then
+		return
+	end
+
+	record.blockDone[track] = true
+	pcall(function()
+		local connection
+		connection = track.Stopped:Connect(function()
+			connection:Disconnect()
+			task.delay(0.3, function()
+				record.blockDone[track] = nil
+			end)
+		end)
+	end)
+
+	-- The marker may have been followed first: the swing is then the same one, now with its real length.
+	for _, item in ipairs(AutoBlock.list) do
+		if item.record == record and item.marker and not item.track and not item.gone then
+			local speed = track.Speed > 0 and track.Speed or 1
+			local length = track.Length > 0 and track.Length or BLOCK_FALLBACK
+			item.track = track
+			item.endsAt = os.clock() - track.TimePosition / speed + length / speed
+			return
+		end
+	end
+
+	blockAdd(record, track, nil)
+end
+
+---The game marked an enemy as in the middle of an M1: followed when nothing else is being followed for it and it is
+---not playing an animation that is known to be something else.
+---@param record table
+---@param marker Instance
+function AutoBlock.onMarker(record, marker)
+	record.m1ing = marker
+	if not active("autoBlock") or not record.ready or not record.alive then
+		return
+	end
+
+	for _, item in ipairs(AutoBlock.list) do
+		if item.record == record and not item.gone then
+			return
+		end
+	end
+
+	for _, track in ipairs(playingTracks(record)) do
+		local id = tonumber(string.match(track.Animation and track.Animation.AnimationId or "", "%d+"))
+		if id and track.IsPlaying and (SHOVE_ID == id or CONSEC_ID == id or (UPPERCUT_IDS[id] and not settings.blockUppercut)) then
+			return
+		end
+	end
+
+	blockAdd(record, nil, marker)
+end
+
+---Find swings nothing announced, judge every swing being followed, and keep block in step with the holds.
+---@param now number
+---@param myPos Vector3?
+function AutoBlock.step(now, myPos)
+	if not active("autoBlock") then
+		if #AutoBlock.list > 0 then
+			AutoBlock.reset()
+		end
+
+		return
+	end
+
+	if not myPos then
+		return
+	end
+
+	if Molly.fresh then
+		Enemies.sync(now)
+		local reach = settings.blockRange + SHOVE_SLACK
+		for _, record in pairs(Enemies.byModel) do
+			if record.ready and record.alive and record.root.Parent and isNear(record, myPos, reach) then
+				for _, track in ipairs(playingTracks(record)) do
+					AutoBlock.onTrack(record, track)
+				end
+
+				local marker = record.model:FindFirstChild("M1ing")
+				record.m1ing = marker
+				if marker then
+					AutoBlock.onMarker(record, marker)
+				end
+			end
+		end
+	end
+
+	if #AutoBlock.list == 0 then
+		return
+	end
+
+	local myLook = getSelfLook()
+	for index = #AutoBlock.list, 1, -1 do
+		if blockJudge(AutoBlock.list[index], now, myPos, myLook) then
+			table.remove(AutoBlock.list, index)
+		end
+	end
+end
+
+---Let go of every swing.
+function AutoBlock.reset()
+	for _, item in ipairs(AutoBlock.list) do
+		blockCut(item)
+	end
+
+	table.clear(AutoBlock.list)
+end
+
+-- Side Dash M1. An enemy's side dash is answered with an M1 as it comes out of the dash. A dash is seen three ways, and
+-- whichever shows first answers: its animation (the event, and the animations read every frame), the game's dash
+-- marker, and the enemy's own movement (a sudden burst of sideways speed, whatever the animation). Close up the dash is
+-- taken from any side and with a wider window; farther out the enemy has to face us and not be carrying itself away. The
+-- turn leads the dasher a little, and the click goes out on the same frame as the turn.
+
+local DASH_FLAGS = setOf({ "dodgevelocity", "InDash", "SideDash" })
+local SIDE_NO_M1 = setOf({ "Counter", "AtomicCounter", "HunterCounter" })
+local SIDE = {
+	START_WINDOW = 0.2, CLOSE_WINDOW = 0.4, COOLDOWN = 0.3, AIM_DOT = 0.2, CLOSE_DIST = 6,
+	BURST_SPEED = 34, BURST_JUMP = 22, CLOSE_SPEED = 30, CLOSE_JUMP = 18, KEEN_SPEED = 22, KEEN_JUMP = 12,
+	MARK_KEEN = 0.2, SIDEWAYS = 0.7, HURT_QUIET = 0.6, AWAY_SPEED = 8, LOOKAHEAD = 0.1, CLOSE_SLACK = 4,
+	RETRY = 0.25, CLOSE_RETRY = 0.4, HOLD = 0.04, LEAD = 0.1, TRACK_LIFE = 0.5, REACH_SLACK = 10,
+}
+
+---The id of an animation track, or nil.
+---@param track AnimationTrack
+---@return number?
+local function animationId(track)
+	return tonumber(string.match(track.Animation and track.Animation.AnimationId or "", "%d+"))
+end
+
+---Cosine of the angle between the way an enemy faces and the way to us, across the ground.
+---@param record table
+---@param myPos Vector3
+---@return number
+local function aimCosine(record, myPos)
+	local toMe = (myPos - record.root.Position) * SHOVE_FLAT
+	local look = record.root.CFrame.LookVector * SHOVE_FLAT
+	if toMe.Magnitude < 0.01 or look.Magnitude < 0.01 then
+		return 1
+	end
+
+	return look.Unit:Dot(toMe.Unit)
+end
+
+---Whether an M1 may go out at this enemy: only a counter is worth sparing.
+---@param record table
+---@return boolean
+local function canSideM1(record)
+	local character = localPlayer.Character
+	if character and character:FindFirstChild("CanBringUp") then
+		return false
+	end
+
+	return not hasChild(record.model, SIDE_NO_M1)
+end
+
+---Whether a dash is already carrying the enemy away from us.
+---@param record table
+---@param myPos Vector3
+---@return boolean
+local function movingAway(record, myPos)
+	local flat = record.root.AssemblyLinearVelocity * SHOVE_FLAT
+	if flat.Magnitude < SIDE.BURST_SPEED - 4 then
+		return false
+	end
+
+	local offset = (myPos - record.root.Position) * SHOVE_FLAT
+	if offset.Magnitude < 0.1 then
+		return false
+	end
+
+	return flat:Dot(offset.Unit) < -SIDE.AWAY_SPEED
+end
+
+---Whether the enemy is playing a side dash animation.
+---@param record table
+---@return boolean
+local function playingSideDash(record)
+	for _, track in ipairs(playingTracks(record)) do
+		local id = animationId(track)
+		if id and SIDE_IDS[id] and track.IsPlaying then
+			return true
+		end
+	end
+
+	return false
+end
+
+---Turn to the dasher, ahead of where it is going, and click on the same frame.
+---@param record table
+---@param seenAt number
+---@param age number? How far into its animation the dash was when seen, nil when seen by its movement.
+---@return boolean done False when only the M1 gap turned it down, so it is worth another try.
+local function answerSide(record, seenAt, age)
+	if not active("sideM1") or not record.alive or not answerable(record) or not canSideM1(record) then
+		return true
+	end
+
+	local now = os.clock()
+	shoveTurn(record, SIDE.LEAD)
+	if not sendM1(SIDE.HOLD) then
+		return M1.nextAt <= now
+	end
+
+	SideDash.count += 1
+	local waited = math.floor((now - seenAt) * 1000 + 0.5)
+	local how = age and string.format("seen +%d ms in", math.floor(age * 1000 + 0.5)) or "by movement"
+	if Molly.sideStat then
+		Molly.sideStat.Text = string.format("%d answered, %s, sent +%d ms", SideDash.count, how, waited)
+	end
+
+	return true
+end
+
+---A side dash has just begun: answered on this very frame, or when its delay is up. Returns whether it is dealt with.
+---@param record table
+---@param myPos Vector3
+---@param now number
+---@param age number?
+---@return boolean
+local function startSide(record, myPos, now, age)
+	if record.sideAt and now - record.sideAt < SIDE.COOLDOWN then
+		return true
+	end
+
+	if isrbxactive and not isrbxactive() then
+		return false
+	end
+
+	local distance = threatDistance(record, myPos, SIDE.LOOKAHEAD)
+	if distance > settings.sideRange then
+		return false
+	end
+
+	local close = distance <= SIDE.CLOSE_DIST
+	if age and age > (close and SIDE.CLOSE_WINDOW or SIDE.START_WINDOW) then
+		return true
+	end
+
+	if not close and (aimCosine(record, myPos) < SIDE.AIM_DOT or movingAway(record, myPos)) then
+		return false
+	end
+
+	if not answerable(record) then
+		return false
+	end
+
+	record.sideAt = now
+	local delay = settings.sideDelay / 1000
+	local retry = close and SIDE.CLOSE_RETRY or SIDE.RETRY
+	if delay <= 0 then
+		if not answerSide(record, now, age) then
+			table.insert(SideDash.pending, { record = record, dueAt = now, seenAt = now, age = age, expiresAt = now + retry })
+		end
+
+		return true
+	end
+
+	table.insert(SideDash.pending, { record = record, dueAt = now + delay, seenAt = now, age = age, expiresAt = now + delay + SIDE.RETRY })
+	return true
+end
+
+---Send the answers whose delay is up, and drop the ones that took too long or no longer make sense.
+---@param now number
+local function stepPending(now)
+	local pending = SideDash.pending
+	for index = #pending, 1, -1 do
+		local item = pending[index]
+		if now > item.expiresAt or not item.record.alive then
+			table.remove(pending, index)
+		elseif now >= item.dueAt and answerSide(item.record, item.seenAt, item.age) then
+			table.remove(pending, index)
+		end
+	end
+end
+
+---An enemy played an animation: a side dash is answered the moment it is seen, and kept in sight until it is.
+---@param record table
+---@param track AnimationTrack
+function SideDash.onTrack(record, track)
+	if not active("sideM1") or not record.ready or not record.alive or record.sideDone[track] then
+		return
+	end
+
+	local id = animationId(track)
+	if not id or not SIDE_IDS[id] or not track.IsPlaying then
+		return
+	end
+
+	local myPos = getSelf()
+	if not myPos then
+		return
+	end
+
+	-- Not in range yet or not answerable yet: step looks again every frame while the dash is young.
+	if startSide(record, myPos, os.clock(), track.TimePosition) then
+		record.sideDone[track] = true
+		pcall(function()
+			local connection
+			connection = track.Stopped:Connect(function()
+				connection:Disconnect()
+				task.delay(0.3, function()
+					record.sideDone[track] = nil
+				end)
+			end)
+		end)
+	else
+		record.sideTracks[track] = os.clock()
+	end
+end
+
+---A dash marker appeared in an enemy's character: SideDash is a side dash by name; the others are one when a side dash
+---animation is playing, and otherwise make the movement check keener for a moment.
+---@param record table
+---@param instance Instance
+function SideDash.onMarker(record, instance)
+	if not active("sideM1") or not record.ready or not record.alive or not DASH_FLAGS[instance.Name] then
+		return
+	end
+
+	local myPos = getSelf()
+	if not myPos then
+		return
+	end
+
+	local now = os.clock()
+	if instance.Name == "SideDash" or playingSideDash(record) then
+		startSide(record, myPos, now, 0)
+	else
+		record.dashMarkAt = now
+	end
+end
+
+---Whether the enemy's speed across the ground has just leapt sideways: a side dash, whatever its animation.
+---@param record table
+---@param now number
+---@return boolean
+local function burstSideways(record, now)
+	local root, humanoid = record.root, record.humanoid
+	if record.lastHealth and humanoid.Health < record.lastHealth then
+		record.hurtAt = now
+	end
+
+	record.lastHealth = humanoid.Health
+
+	local velocity = root.AssemblyLinearVelocity * SHOVE_FLAT
+	if velocity.Magnitude < 1 and record.motionPos and now > record.motionAt then
+		velocity = (root.Position - record.motionPos) * SHOVE_FLAT / (now - record.motionAt)
+	end
+
+	record.motionPos, record.motionAt = root.Position, now
+
+	local previous = record.planar or velocity
+	local older = record.planarOlder or previous
+	record.planarOlder, record.planar = previous, velocity
+
+	local keen = record.dashMarkAt and now - record.dashMarkAt < SIDE.MARK_KEEN
+	local close = record.sideNear
+	local speed = keen and SIDE.KEEN_SPEED or (close and SIDE.CLOSE_SPEED or SIDE.BURST_SPEED)
+	local leap = keen and SIDE.KEEN_JUMP or (close and SIDE.CLOSE_JUMP or SIDE.BURST_JUMP)
+	if velocity.Magnitude < speed or now - (record.hurtAt or 0) <= SIDE.HURT_QUIET then
+		return false
+	end
+
+	if math.max((velocity - previous).Magnitude, (velocity - older).Magnitude) < leap then
+		return false
+	end
+
+	local state = humanoid:GetState()
+	if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.FallingDown or state == Enum.HumanoidStateType.PlatformStanding then
+		return false
+	end
+
+	local look = root.CFrame.LookVector * SHOVE_FLAT
+	local along = look.Magnitude >= 0.1 and look.Unit:Dot(velocity.Unit) or 0
+	return math.abs(along) < SIDE.SIDEWAYS
+end
+
+---One pass of side dash M1. The pass before physics reads animations and markers; the one after it watches movement,
+---and both send the answers whose time has come.
+---@param now number
+---@param myPos Vector3?
+function SideDash.step(now, myPos)
+	if not active("sideM1") then
+		if #SideDash.pending > 0 then
+			table.clear(SideDash.pending)
+		end
+
+		return
+	end
+
+	if not myPos then
+		return
+	end
+
+	stepPending(now)
+	local reach = settings.sideRange + SIDE.REACH_SLACK
+	for model, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent and record.humanoid.Health > 0 and isNear(record, myPos, reach) then
+			if Molly.fresh then
+				for track, seenAt in pairs(record.sideTracks) do
+					if not track.IsPlaying or now - seenAt > SIDE.TRACK_LIFE or record.sideDone[track] then
+						record.sideTracks[track] = nil
+					elseif startSide(record, myPos, now, track.TimePosition) then
+						record.sideDone[track] = true
+						record.sideTracks[track] = nil
+					end
+				end
+
+				for _, track in ipairs(playingTracks(record)) do
+					SideDash.onTrack(record, track)
+				end
+
+				local marker = record.model:FindFirstChild("SideDash")
+				if marker and not record.sideDone[marker] then
+					record.sideDone[marker] = true
+					SideDash.onMarker(record, marker)
+				elseif not marker then
+					record.sideDone.marker = nil
+				end
+			else
+				record.sideNear = isNear(record, myPos, SIDE.CLOSE_DIST + SIDE.CLOSE_SLACK)
+				if burstSideways(record, now) then
+					startSide(record, myPos, now, nil)
+				end
+			end
+		else
+			record.planar, record.planarOlder, record.motionPos = nil, nil, nil
+		end
+	end
+end
+
+---Forget everything a side dash was about to do.
+function SideDash.reset()
+	table.clear(SideDash.pending)
+	for _, record in pairs(Enemies.byModel) do
+		table.clear(record.sideTracks)
+		record.sideAt = nil
+	end
+end
+
+-- Predict Block. An enemy's side dash close to us is blocked from the moment it starts, before its M1 exists to be
+-- answered, and block is let go of once the dash and a short tail are over. It is the passive answer to a side dash; the
+-- aggressive one is Side Dash M1.
+
+
+---Whether an enemy is in front of us (block only stops blows from the front).
+---@param record table
+---@param myPos Vector3
+---@param myLook Vector3?
+---@param distance number
+---@return boolean
+local function isInFront(record, myPos, myLook, distance)
+	local toMe = (myPos - record.root.Position) * SHOVE_FLAT
+	if distance <= BLOCK_OVERLAP or toMe.Magnitude < 0.01 or not myLook or myLook.Magnitude < 0.01 then
+		return true
+	end
+
+	return myLook.Unit:Dot(-toMe.Unit) >= BLOCK_FRONT
+end
+
+---Judge one dash: block it if it is a threat in reach, and say whether it is over.
+---@param item table
+---@param now number
+---@param myPos Vector3
+---@param myLook Vector3?
+---@return boolean done
+local function predictJudge(item, now, myPos, myLook)
+	local record, track = item.record, item.track
+	if not record.alive or not record.root.Parent or selfDown() or swingCancelled(record) then
+		Block.cut(item, now)
+		return true
+	end
+
+	local tail = settings.predictTail / 1000
+	if track and not track.IsPlaying and now < item.endsAt - BLOCK_CUT_SLACK and not item.holding then
+		return true
+	end
+
+	if item.marker and not item.marker.Parent and not item.gone then
+		item.gone = now
+		item.endsAt = now
+		if item.holding then
+			Block.hold(item, tail, now)
+		end
+	end
+
+	if now >= item.endsAt + tail then
+		Block.cut(item, now)
+		return true
+	end
+
+	local distance = threatDistance(record, myPos, BLOCK_LOOKAHEAD)
+	if item.holding then
+		if distance > settings.predictRange + BLOCK_RELEASE_PAST then
+			Block.cut(item, now)
+			return true
+		end
+
+		if item.marker and not item.gone then
+			Block.hold(item, BLOCK_MARKER_RENEW + tail, now)
+		end
+
+		return false
+	end
+
+	if distance <= settings.predictRange and isInFront(record, myPos, myLook, distance) and not movingAway(record, myPos) and answerable(record) and not (isrbxactive and not isrbxactive()) then
+		item.holding = true
+		Predict.count += 1
+		if Molly.predictStat then
+			Molly.predictStat.Text = string.format("%d blocked", Predict.count)
+		end
+
+		if item.marker and not item.gone then
+			Block.hold(item, BLOCK_MARKER_RENEW + tail, now)
+		else
+			Block.hold(item, math.max(item.endsAt + tail - now, tail), now)
+		end
+	end
+
+	return false
+end
+
+---Start following a dash.
+---@param record table
+---@param track AnimationTrack?
+---@param marker Instance?
+local function predictAdd(record, track, marker)
+	local now = os.clock()
+	local item = { record = record, track = track, marker = marker, holding = false }
+	if track then
+		local speed = track.Speed > 0 and track.Speed or 1
+		local length = track.Length > 0 and track.Length or BLOCK_FALLBACK
+		item.endsAt = now - track.TimePosition / speed + length / speed
+	else
+		item.endsAt = now + BLOCK_MARKER_MAX
+	end
+
+	table.insert(Predict.list, item)
+	local myPos = getSelf()
+	if myPos and predictJudge(item, now, myPos, getSelfLook()) then
+		table.remove(Predict.list, table.find(Predict.list, item))
+	end
+end
+
+---An enemy played an animation: a side dash is followed.
+---@param record table
+---@param track AnimationTrack
+function Predict.onTrack(record, track)
+	if not active("sidePredict") or not record.ready or not record.alive or record.predictDone[track] or not track.IsPlaying then
+		return
+	end
+
+	local id = animationId(track)
+	if not id or not SIDE_IDS[id] then
+		return
+	end
+
+	record.predictDone[track] = true
+	pcall(function()
+		local connection
+		connection = track.Stopped:Connect(function()
+			connection:Disconnect()
+			task.delay(0.3, function()
+				record.predictDone[track] = nil
+			end)
+		end)
+	end)
+
+	for _, item in ipairs(Predict.list) do
+		if item.record == record and item.marker and not item.track and not item.gone then
+			local speed = track.Speed > 0 and track.Speed or 1
+			local length = track.Length > 0 and track.Length or BLOCK_FALLBACK
+			item.track = track
+			item.endsAt = os.clock() - track.TimePosition / speed + length / speed
+			return
+		end
+	end
+
+	predictAdd(record, track, nil)
+end
+
+---The game's SideDash marker appeared in an enemy: followed when nothing else is being followed for it.
+---@param record table
+---@param marker Instance
+function Predict.onMarker(record, marker)
+	if not active("sidePredict") or not record.ready or not record.alive then
+		return
+	end
+
+	for _, item in ipairs(Predict.list) do
+		if item.record == record and not item.gone then
+			return
+		end
+	end
+
+	predictAdd(record, nil, marker)
+end
+
+---Find dashes nothing announced and judge every dash being followed.
+---@param now number
+---@param myPos Vector3?
+function Predict.step(now, myPos)
+	if not active("sidePredict") then
+		if #Predict.list > 0 then
+			Predict.reset()
+		end
+
+		return
+	end
+
+	if not myPos then
+		return
+	end
+
+	if Molly.fresh then
+		local reach = settings.predictRange + SHOVE_SLACK
+		for _, record in pairs(Enemies.byModel) do
+			if record.ready and record.alive and record.root.Parent and isNear(record, myPos, reach) then
+				for _, track in ipairs(playingTracks(record)) do
+					Predict.onTrack(record, track)
+				end
+
+				local marker = record.model:FindFirstChild("SideDash")
+				if marker then
+					Predict.onMarker(record, marker)
+				end
+			end
+		end
+	end
+
+	if #Predict.list == 0 then
+		return
+	end
+
+	local myLook = getSelfLook()
+	for index = #Predict.list, 1, -1 do
+		if predictJudge(Predict.list[index], now, myPos, myLook) then
+			table.remove(Predict.list, index)
+		end
+	end
+end
+
+---Let go of every dash.
+function Predict.reset()
+	for _, item in ipairs(Predict.list) do
+		Block.cut(item, os.clock())
+	end
+
+	table.clear(Predict.list)
+end
+
+-- Device Spoofer. The game's own scripts are shown a PC: no touch screen, a keyboard and a mouse, the last input from a
+-- keyboard, a Windows platform. Molly's own reads see the real values (checkcaller). The hooks go in the first time the
+-- spoofer is switched on and stay for the session, passing everything through while it is off. A script that read the
+-- device once when it loaded has to load again (a respawn is usually enough).
+
+local SPOOF_VALUES = { TouchEnabled = false, KeyboardEnabled = true, MouseEnabled = true, GamepadEnabled = false, VREnabled = false }
+local Spoof = shared.MollySpoof or { on = false, installed = false }
+shared.MollySpoof = Spoof
+
+---Hook the input service's reads. Returns false when the executor lacks what is needed.
+---@return boolean
+function Spoof.install()
+	if Spoof.installed then
+		return true
+	end
+
+	if not (hookmetamethod and newcclosure and checkcaller and getnamecallmethod) then
+		Spoof.failed = true
+		return false
+	end
+
+	Spoof.service = userInputService
+	local methods = {
+		GetLastInputType = newcclosure(function()
+			return Enum.UserInputType.Keyboard
+		end),
+		GetPlatform = newcclosure(function()
+			return Enum.Platform.Windows
+		end),
+	}
+
+	local oldIndex
+	oldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
+		if Spoof.on and self == Spoof.service and not checkcaller() then
+			local value = SPOOF_VALUES[key]
+			if value ~= nil then
+				return value
+			end
+
+			if methods[key] then
+				return methods[key]
+			end
+		end
+
+		return oldIndex(self, key)
+	end))
+
+	local oldNamecall
+	oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+		if Spoof.on and self == Spoof.service and not checkcaller() then
+			local method = getnamecallmethod()
+			if method == "GetLastInputType" then
+				return Enum.UserInputType.Keyboard
+			elseif method == "GetPlatform" then
+				return Enum.Platform.Windows
+			end
+		end
+
+		return oldNamecall(self, ...)
+	end))
+
+	Spoof.installed = true
+	return true
+end
+
+---Follow the setting, and keep the card's line up to date.
+function Spoof.step()
+	local want = settings.deviceSpoof and not Molly.dead
+	if want and not Spoof.installed then
+		Spoof.install()
+	end
+
+	Spoof.on = want and Spoof.installed or false
+	if Molly.deviceStat then
+		local text = (Spoof.failed and want) and "Spoofer needs hookmetamethod" or (Spoof.on and "Spoofer on, respawn to apply" or "Spoofer off")
+		if Molly.deviceStat.Text ~= text then
+			Molly.deviceStat.Text = text
+		end
+	end
+end
+
+-- Mouse Tap. The left mouse button is sent to the game as an M1: the press when the button goes down, the release when
+-- it comes up, and nothing in between, since the game keeps swinging while the click is held. Block is let go of first,
+-- as for any M1. A click on a button or a window is not an M1.
+
+---Whether the pointer is over one of Molly's windows or a clickable part of the game's own screen.
+---@param input InputObject
+---@return boolean
+local function overGui(input)
+	local mouse = userInputService:GetMouseLocation()
+	for _, object in ipairs({ Molly.window, Molly.opener }) do
+		if object and object.Visible then
+			local position, size = object.AbsolutePosition, object.AbsoluteSize
+			if mouse.X >= position.X and mouse.X <= position.X + size.X and mouse.Y >= position.Y and mouse.Y <= position.Y + size.Y then
+				return true
+			end
+		end
+	end
+
+	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then
+		return false
+	end
+
+	local ok, objects = pcall(playerGui.GetGuiObjectsAtPosition, playerGui, input.Position.X, input.Position.Y)
+	if not ok then
+		return false
+	end
+
+	for _, object in ipairs(objects) do
+		if object.Visible and (object:IsA("GuiButton") or object.Active) then
+			return true
+		end
+	end
+
+	return false
+end
+
+---The mouse went down.
+---@param input InputObject
+---@param processed boolean
+function Tap.press(input, processed)
+	if Molly.dead or Tap.down or not settings.mouseTap or capture or dragMode or userInputService:GetFocusedTextBox() then
+		return
+	end
+
+	if processed and overGui(input) then
+		return
+	end
+
+	if not getCommunicate() then
+		return
+	end
+
+	local now = os.clock()
+	if userInputService:IsKeyDown(BLOCK_KEY) or userInputService.TouchEnabled or Block.holding then
+		Block.holding = false
+		Block.pausedUntil = now + M1_HOLD
+		send(RELEASE)
+	end
+
+	Tap.down = true
+	M1.nextAt = math.max(M1.nextAt, now + M1_GAP)
+	send({ Goal = "LeftClick", Mobile = true })
+end
+
+---The mouse came up (or the toggle went off, or we are leaving): the click is always finished.
+function Tap.release()
+	if not Tap.down then
+		return
+	end
+
+	Tap.down = false
+	M1.nextAt = math.max(M1.nextAt, os.clock() + M1_GAP)
+	send({ Goal = "LeftClickRelease", Mobile = true })
+	if userInputService:IsKeyDown(BLOCK_KEY) and not userInputService:GetFocusedTextBox() then
+		task.delay(M1_HOLD, function()
+			if not Molly.dead and userInputService:IsKeyDown(BLOCK_KEY) then
+				send(PRESS)
+			end
+		end)
+	end
+end
+
+---Finish a click whose release was missed.
+function Tap.step()
+	if Tap.down and (not settings.mouseTap or not userInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)) then
+		Tap.release()
+	end
 end
 
 function Molly.select(name)
@@ -1221,7 +2476,7 @@ function Molly.select(name)
 	end
 end
 
-local function addTab(sidebar, window, name, glyph, y)
+local function addTab(sidebar, window, name, glyph, y, canvasHeight)
 	local tab = {}
 	tab.button = button(sidebar, "", 9, y, 112, 25, COLORS.active, function()
 		Molly.select(name)
@@ -1230,7 +2485,14 @@ local function addTab(sidebar, window, name, glyph, y)
 	tab.icon = label(tab.button, glyph, 9, 0, 18, 25, 13, COLORS.dim)
 	tab.text = label(tab.button, name, 33, 0, 76, 25, 11, COLORS.dim, Enum.FontWeight.Medium)
 
-	local page = create("Frame", { Position = UDim2.fromOffset(132, 0), Size = UDim2.fromOffset(WINDOW.X - 132, WINDOW.Y), BackgroundTransparency = 1 }, window)
+	local page = create(canvasHeight and "ScrollingFrame" or "Frame", { Position = UDim2.fromOffset(132, 0), Size = UDim2.fromOffset(WINDOW.X - 132, WINDOW.Y), BackgroundTransparency = 1 }, window)
+	if canvasHeight then
+		page.CanvasSize = UDim2.fromOffset(0, canvasHeight)
+		page.ScrollBarThickness = 4
+		page.BorderSizePixel = 0
+		page.ScrollingDirection = Enum.ScrollingDirection.Y
+	end
+
 	Molly.pages[name] = page
 	Molly.tabs[name] = tab
 	return page
@@ -1247,6 +2509,12 @@ function Molly.detach()
 
 	Shove.reset()
 	Consec.reset()
+	AutoBlock.reset()
+	Predict.reset()
+	SideDash.reset()
+	Block.reset(true)
+	Tap.release()
+	Spoof.on = false
 	for _, connection in ipairs(Molly.connections) do
 		connection:Disconnect()
 	end
@@ -1265,6 +2533,7 @@ local function build()
 	Molly.gui = create("ScreenGui", { Name = "Molly", ResetOnSpawn = false, IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 100 }, (gethui and gethui()) or coreGui)
 
 	local window = frame(Molly.gui, 0, 0, WINDOW.X, WINDOW.Y, COLORS.window, 8)
+	Molly.window = window
 	window.AnchorPoint = Vector2.new(0.5, 0.5)
 	window.Position = UDim2.fromScale(0.5, 0.5)
 	window.Active = true
@@ -1283,7 +2552,7 @@ local function build()
 
 	label(sidebar, "Features", 9, 66, 100, 16, 11, COLORS.dim)
 	local pages = {}
-	pages.Combat = addTab(sidebar, window, "Combat", "\u{2694}", 82)
+	pages.Combat = addTab(sidebar, window, "Combat", "\u{2694}", 82, 640)
 	pages.Movement = addTab(sidebar, window, "Movement", "\u{27A4}", 113)
 	pages.Whitelist = addTab(sidebar, window, "Whitelist", "\u{265F}", 144)
 	label(sidebar, "Utility", 9, 174, 100, 16, 11, COLORS.dim)
@@ -1304,20 +2573,47 @@ local function build()
 		end
 	end
 
-	-- Combat: Shove M1.
-	local shove = card(pages.Combat, "Shove M1", 10, 18, 268, 178)
+	-- Combat: one card per feature. Each has its master checkbox, its key, and Hold Mode (the feature runs only while the
+	-- key is down).
+	local shove = card(pages.Combat, "Shove M1", 10, 18, 268, 202)
 	checkbox(shove, 37, "Shove M1", "shoveM1")
-	keybind(shove, 62, "Toggle Key", "keyShove", "keyOne")
-	checkbox(shove, 88, "Face enemy", "shoveFace")
-	slider(shove, 114, "M1 Delay", "shoveDelay", 0, 150, 5, " ms")
-	Molly.shoveStat = label(shove, Shove.lag, 13, 152, 242, 17, 10, COLORS.dim)
+	keybind(shove, 62, "Key", "keyShove", "keyOne")
+	checkbox(shove, 88, "Hold Mode", "holdShove")
+	checkbox(shove, 113, "Face enemy", "shoveFace")
+	slider(shove, 139, "M1 Delay", "shoveDelay", 0, 150, 5, " ms")
+	Molly.shoveStat = label(shove, Shove.lag, 13, 177, 242, 17, 10, COLORS.dim)
 
-	-- Combat: Consecutive Block.
-	local consec = card(pages.Combat, "Consecutive Block", 10, 206, 268, 152)
+	local consec = card(pages.Combat, "Consecutive Block", 10, 230, 268, 170)
 	checkbox(consec, 37, "Consecutive Block", "consecBlock")
-	keybind(consec, 62, "Toggle Key", "keyConsec", "keyOne")
-	slider(consec, 88, "Unblock Lead", "consecLead", 0, 200, 5, " ms")
-	Molly.consecStat = label(consec, "0 blocked", 13, 126, 242, 17, 10, COLORS.dim)
+	keybind(consec, 62, "Key", "keyConsec", "keyOne")
+	checkbox(consec, 88, "Hold Mode", "holdConsec")
+	slider(consec, 114, "Unblock Lead", "consecLead", 0, 200, 5, " ms")
+	Molly.consecStat = label(consec, "0 blocked", 13, 148, 242, 17, 10, COLORS.dim)
+
+	local side = card(pages.Combat, "Side Dash M1", 10, 410, 268, 210)
+	checkbox(side, 37, "Side Dash M1", "sideM1")
+	keybind(side, 62, "Key", "keySide", "keyOne")
+	checkbox(side, 88, "Hold Mode", "holdSide")
+	slider(side, 114, "Range", "sideRange", 4, 20, 1, " studs")
+	slider(side, 150, "M1 Delay", "sideDelay", 0, 150, 5, " ms")
+	Molly.sideStat = label(side, "0 answered", 13, 188, 242, 17, 10, COLORS.dim)
+
+	local autoBlock = card(pages.Combat, "Auto Block", 288, 18, 268, 238)
+	checkbox(autoBlock, 37, "Auto Block", "autoBlock")
+	keybind(autoBlock, 62, "Key", "keyBlock", "keyOne")
+	checkbox(autoBlock, 88, "Hold Mode", "holdBlock")
+	checkbox(autoBlock, 113, "Block uppercut", "blockUppercut")
+	slider(autoBlock, 139, "Block Range", "blockRange", 5, 30, 1, " studs")
+	slider(autoBlock, 175, "Hold Tail", "blockTail", 0, 150, 5, " ms")
+	Molly.blockStat = label(autoBlock, "0 blocked", 13, 213, 242, 17, 10, COLORS.dim)
+
+	local predict = card(pages.Combat, "Predict Block", 288, 266, 268, 210)
+	checkbox(predict, 37, "Predict Block", "sidePredict")
+	keybind(predict, 62, "Key", "keyPredict", "keyOne")
+	checkbox(predict, 88, "Hold Mode", "holdPredict")
+	slider(predict, 114, "Range", "predictRange", 5, 30, 1, " studs")
+	slider(predict, 150, "Hold Tail", "predictTail", 0, 400, 5, " ms")
+	Molly.predictStat = label(predict, "0 blocked", 13, 188, 242, 17, 10, COLORS.dim)
 	refreshStatus()
 
 	-- Indicator: the move timer readout.
@@ -1347,6 +2643,52 @@ local function build()
 		drag.Text = dragMode and "Done dragging" or "Drag Indicators"
 	end)
 
+	-- Misc: Device Spoofer and Mouse Tap.
+	local device = card(pages.Misc, "Device", 288, 18, 268, 172)
+	checkbox(device, 37, "Device Spoofer", "deviceSpoof")
+	keybind(device, 62, "Spoofer Key", "keySpoof", "keyOne")
+	checkbox(device, 88, "Mouse Tap", "mouseTap")
+	keybind(device, 113, "Tap Key", "keyTap", "keyOne")
+	Molly.deviceStat = label(device, "Spoofer off", 13, 144, 242, 17, 10, COLORS.dim)
+
+	-- Misc: the feature window, a small see-through list of the Combat features: green while one is running, grey
+	-- while it is not. It can be moved while the menu is open, and where it is left is kept.
+	local windowCard = card(pages.Misc, "Feature Window", 10, 258, 268, 62)
+	checkbox(windowCard, 37, "Show feature window", "featIndicator")
+	local featureFrame = frame(Molly.gui, 0, 0, 160, 10 + #FEATURES * 20, COLORS.window, 6)
+	featureFrame.BackgroundTransparency = 0.6
+	featureFrame.Position = UDim2.fromScale(settings.featX, settings.featY)
+	local featureRows, featureShown = {}, {}
+	for index, feature in ipairs(FEATURES) do
+		featureRows[index] = label(featureFrame, feature.name, 12, 5 + (index - 1) * 20, 140, 18, 11, COLORS.dim, Enum.FontWeight.Medium)
+	end
+
+	draggable(featureFrame, featureFrame, function()
+		return window.Visible
+	end, function()
+		local view = workspace.CurrentCamera.ViewportSize
+		if not (view.X > 0 and view.Y > 0) then
+			return
+		end
+
+		local position = featureFrame.AbsolutePosition
+		settings.featX = math.clamp(math.floor(position.X / view.X * 1000 + 0.5) / 1000, 0, 1)
+		settings.featY = math.clamp(math.floor(position.Y / view.Y * 1000 + 0.5) / 1000, 0, 1)
+		Config.queueSave()
+	end)
+
+	connect(runService.RenderStepped, function()
+		featureFrame.Visible = settings.featIndicator
+		featureFrame.Active = window.Visible
+		for index, feature in ipairs(FEATURES) do
+			local on = active(feature.flag)
+			if featureShown[index] ~= on then
+				featureShown[index] = on
+				featureRows[index].TextColor3 = on and COLORS.on or COLORS.dim
+			end
+		end
+	end)
+
 	connect(runService.RenderStepped, function()
 		local left = math.max(0, timerEnd - os.clock())
 		indicator.Visible = dragMode or (settings.indicators and settings.moveTimer and left > 0)
@@ -1367,6 +2709,7 @@ local function build()
 			setOpen(true)
 		end
 	end)
+	Molly.opener = opener
 	round(opener, 14)
 	outline(opener, COLORS.accent)
 	opener.Visible = false
@@ -1402,30 +2745,114 @@ local function build()
 		local name = input.KeyCode.Name
 		if name == settings.keyOne or name == settings.keyTwo then
 			setOpen(not window.Visible)
-		elseif name == settings.keyConsec then
-			settings.consecBlock = not settings.consecBlock
-			Molly.painters.consecBlock()
-			refreshStatus()
+		end
+
+		if name == settings.keySpoof then
+			settings.deviceSpoof = not settings.deviceSpoof
+			Molly.painters.deviceSpoof()
 			Config.queueSave()
-		elseif name == settings.keyShove then
-			settings.shoveM1 = not settings.shoveM1
-			Molly.painters.shoveM1()
-			refreshStatus()
+		end
+
+		if name == settings.keyTap then
+			settings.mouseTap = not settings.mouseTap
+			Molly.painters.mouseTap()
 			Config.queueSave()
+		end
+
+		-- A feature's key: in Hold Mode it runs the feature while it is down, otherwise it switches it on or off.
+		for _, feature in ipairs(FEATURES) do
+			if name == settings[feature.key] then
+				if settings[feature.hold] then
+					Molly.held[feature.flag] = true
+				else
+					settings[feature.flag] = not settings[feature.flag]
+					Molly.painters[feature.flag]()
+					Config.queueSave()
+				end
+
+				refreshStatus()
+			end
 		end
 	end)
 
+	-- Letting go of a feature's key ends its Hold Mode run, whatever else is going on.
+	connect(userInputService.InputEnded, function(input)
+		if input.UserInputType ~= Enum.UserInputType.Keyboard then
+			return
+		end
+
+		local name = input.KeyCode.Name
+		for _, feature in ipairs(FEATURES) do
+			if name == settings[feature.key] and Molly.held[feature.flag] then
+				Molly.held[feature.flag] = nil
+				refreshStatus()
+			end
+		end
+	end)
+
+	-- Mouse Tap: the left button is the M1 while it is held.
+	connect(userInputService.InputBegan, function(input, processed)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			Molly.guard("tap", Tap.press, input, processed)
+		end
+	end)
+	connect(userInputService.InputEnded, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			Molly.guard("tap", Tap.release)
+		end
+	end)
+
+	-- Block stays up through a physical release of the key while a swing is still being held against.
+	connect(userInputService.InputEnded, function(input)
+		if input.KeyCode == BLOCK_KEY and Block.holding then
+			task.delay(0.03, function()
+				if not Molly.dead and Block.holding then
+					send(PRESS)
+				end
+			end)
+		end
+	end)
+
+	-- A new character starts with nothing held.
+	connect(localPlayer.CharacterRemoving, function()
+		Shove.reset()
+		Consec.reset()
+		AutoBlock.reset()
+		Predict.reset()
+		SideDash.reset()
+		Block.reset(false)
+		Tap.down = false
+	end)
+
 	-- Every feature runs from here, each in its own guard so one failing does not stop the others.
-	local function frameStep()
+	local function frameStep(fresh)
 		local now = os.clock()
 		local myPos = getSelf()
+		Molly.fresh = fresh
+		if fresh then
+			Molly.pass = (Molly.pass or 0) + 1
+		end
+
+		Molly.guard("autoblock", AutoBlock.step, now, myPos)
+		Molly.guard("predict", Predict.step, now, myPos)
+		Molly.guard("side", SideDash.step, now, myPos)
 		Molly.guard("consec", Consec.step, now, myPos)
 		Molly.guard("shove", Shove.step, now, myPos)
+		Molly.guard("block", Block.update, now)
+		if fresh then
+			Molly.guard("spoof", Spoof.step)
+			Molly.guard("tap", Tap.step)
+		end
 	end
 
-	-- Before the physics step as well as after it, so a shove is seen a frame sooner.
-	connect(runService.PreSimulation, frameStep)
-	connect(runService.Heartbeat, frameStep)
+	-- The pass before physics reads the animations and markers (and so sees a swing a frame sooner); the pass after it
+	-- only judges what is already followed.
+	connect(runService.PreSimulation, function()
+		frameStep(true)
+	end)
+	connect(runService.Heartbeat, function()
+		frameStep(false)
+	end)
 
 	Molly.select("Misc")
 end
